@@ -12,7 +12,7 @@ import { Dist } from "./dist";
 import { HspcParam } from "./hspc";
 import message from "./message";
 import { readLink } from "./link";
-import { unixpath, win32path, cnvUnixPath } from "./wine";
+import { cnvUnixPath } from "./wine";
 
 /**
  * 正規表現の特殊文字をエスケープする。
@@ -26,8 +26,10 @@ const regExpWordEscape = (word: string) =>
  * @param buffer 変換されるバッファ変数
  */
 const bufferToString = (buffer: Buffer): string => {
+  if (buffer.length === 0) return "";
   const charset = encoding.detect(buffer);
-  if (!iconv.encodingExists(charset)) throw new Error("Not support codepage");
+  if (typeof charset !== "string" || !iconv.encodingExists(charset))
+    throw new Error("Not support codepage");
   return iconv.decode(buffer, charset);
 };
 
@@ -39,36 +41,28 @@ const readFile = async (
   dist: Dist,
   hspcParam: HspcParam
 ): Promise<{ file: string; buffer: Buffer }> => {
-  let file: string;
-  let buffer: Buffer;
+  const read = promisify(fs.readFile);
   const curdir = hspcParam.unix?.curdir || hspcParam.curdir;
   const commondir = hspcParam.unix?.commondir || hspcParam.commondir;
 
-  // ファイルのロングパスを求める。
-  // もし、wineModeが有効なら、location.fileはwin形のパスが格納されているので、unix系に変換する必要があります。
-  if (location.file) {
-    file = dist.wine
-      ? await readLink(await cnvUnixPath(location.file))
-      : location.file;
-    if (path.isAbsolute(file)) {
-      buffer = await promisify(fs.readFile)(file);
-      if (path.basename(file) === get.option.tempName()) file = dist.refname;
-    } else {
-      const name1 = path.resolve(curdir, file);
-      try {
-        buffer = await promisify(fs.readFile)(name1);
-        file = name1;
-      } catch (error) {
-        const name2 = path.resolve(commondir, file);
-        buffer = await promisify(fs.readFile)(name2);
-        file = name2;
-      }
-    }
-  } else {
-    file = dist.file !== dist.refname ? dist.refname : dist.file;
-    buffer = await promisify(fs.readFile)(file);
+  const reported = location.file && dist.wine
+    ? await readLink(await cnvUnixPath(location.file))
+    : location.file;
+  const file = path.resolve(curdir, reported || dist.file);
+
+  // 未保存の変更がある場合、コンパイルした一時ファイルから位置を求め、
+  // エディタには元のファイル名を返す。
+  if (!reported || !path.relative(file, dist.refname) || !path.relative(file, dist.file))
+    return { file: dist.refname, buffer: await read(dist.file) };
+
+  if (path.isAbsolute(reported)) return { file, buffer: await read(file) };
+
+  try {
+    return { file, buffer: await read(file) };
+  } catch (error) {
+    const common = path.resolve(commondir, reported);
+    return { file: common, buffer: await read(common) };
   }
-  return { file, buffer };
 };
 
 /**
@@ -77,6 +71,7 @@ const readFile = async (
 const getRange = (location: message["location"], buffer: Buffer): Range => {
   if (location.line) {
     const line = bufferToString(buffer).split("\n")[location.line - 1];
+    if (line === undefined) return new Range();
     if (location.word) {
       const column = line.search(RegExp(regExpWordEscape(location.word), "ig"));
 
